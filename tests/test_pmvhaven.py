@@ -1,5 +1,7 @@
-import io
 import json
+import os
+import stat
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -16,7 +18,7 @@ from yt_dlp_plugins.extractor.pmvhaven import (
 
 
 def _make_ie(cls, params=None):
-    ydl = YoutubeDL({'quiet': True, 'no_warnings': True, **(params or {})})
+    ydl = YoutubeDL({'quiet': True, 'no_warnings': True, 'cachedir': False, **(params or {})})
     ie = cls(ydl)
     return ie, ydl
 
@@ -165,6 +167,96 @@ class TestAuthentication:
         ):
             with pytest.raises(ExtractorError, match='Rule violation'):
                 ie._perform_login('user@example.com', 'supersecret')
+
+    def test_persists_and_reuses_cached_session_across_runs(self, tmp_path):
+        cache_dir = str(tmp_path)
+        future_exp = int(time.time()) + 86400
+
+        # Run 1: fresh login saves session cookies to disk
+        ie1, _ = _make_ie(PMVHavenIE, {'cachedir': cache_dir})
+        fake_urlh = SimpleNamespace(status=200)
+        sign_in_resp = {'token': 'tok_123', 'user': {'id': 'u1', 'email': 'user@example.com'}}
+        session_resp = {'session': {'id': 's1'}, 'user': {'id': 'u1', 'username': 'alice'}}
+
+        def fake_sign_in(*args, **kwargs):
+            ie1._set_cookie(
+                'pmvhaven.com',
+                '__Secure-better-auth.session_token',
+                'sess-secret-value',
+                expire_time=future_exp,
+                secure=True,
+            )
+            return sign_in_resp, fake_urlh
+
+        with (
+            patch.object(ie1, '_download_json_handle', side_effect=fake_sign_in) as mock_post1,
+            patch.object(ie1, '_fetch_session', return_value=session_resp),
+        ):
+            ie1._perform_login('User@Example.com', 'supersecret')
+
+        assert mock_post1.call_count == 1
+        cache_file = tmp_path / 'pmvhaven' / f'{PMVHavenIE._session_cache_key("user@example.com")}.json'
+        assert cache_file.exists()
+        assert stat.S_IMODE(os.stat(cache_file).st_mode) == 0o600
+        assert 'supersecret' not in cache_file.read_text()
+
+        # Run 2: new YoutubeDL instance restores cookies and skips POST /sign-in/email
+        ie2, ydl2 = _make_ie(PMVHavenIE, {'cachedir': cache_dir})
+        with (
+            patch.object(ie2, '_download_json_handle') as mock_post2,
+            patch.object(ie2, '_fetch_session', return_value=session_resp) as mock_sess2,
+        ):
+            ie2._perform_login('user@example.com', 'supersecret')
+
+        mock_post2.assert_not_called()
+        mock_sess2.assert_called_once()
+        cookies = ie2._get_cookies('https://pmvhaven.com/api/auth/session')
+        assert cookies['__Secure-better-auth.session_token'].value == 'sess-secret-value'
+        assert getattr(ydl2, '_pmvhaven_logged_in_user') == 'user@example.com'
+
+    def test_expired_cached_session_falls_back_to_fresh_login(self, tmp_path):
+        cache_dir = str(tmp_path)
+        future_exp = int(time.time()) + 3600
+
+        # Seed cache with a revoked session cookie
+        ie_seed, _ = _make_ie(PMVHavenIE, {'cachedir': cache_dir})
+        ie_seed._set_cookie(
+            'pmvhaven.com',
+            'better-auth.session_token',
+            'stale-token',
+            expire_time=future_exp,
+            secure=True,
+        )
+        ie_seed._save_cached_session('user@example.com')
+
+        # Next run: /api/auth/session returns no user -> should fall back to POST /sign-in/email
+        ie, _ = _make_ie(PMVHavenIE, {'cachedir': cache_dir})
+        fake_urlh = SimpleNamespace(status=200)
+        sign_in_resp = {'token': 'tok_new', 'user': {'id': 'u1'}}
+
+        def fake_sign_in(*args, **kwargs):
+            ie._set_cookie(
+                'pmvhaven.com',
+                'better-auth.session_token',
+                'fresh-token',
+                expire_time=future_exp,
+                secure=True,
+            )
+            return sign_in_resp, fake_urlh
+
+        with (
+            patch.object(ie, '_download_json_handle', side_effect=fake_sign_in) as mock_post,
+            patch.object(ie, '_fetch_session', side_effect=[{'session': None, 'user': None}, {'user': {'id': 'u1'}}]),
+        ):
+            ie._perform_login('user@example.com', 'supersecret')
+
+        mock_post.assert_called_once()
+        cookies = ie._get_cookies('https://pmvhaven.com/api/auth/session')
+        assert cookies['better-auth.session_token'].value == 'fresh-token'
+
+    def test_no_cache_dir_skips_session_cache(self, tmp_path):
+        ie, _ = _make_ie(PMVHavenIE, {'cachedir': False})
+        assert not ie._restore_cached_session('user@example.com')
 
 
 class TestVideoExtraction:

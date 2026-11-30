@@ -68,6 +68,13 @@ Then run:
 yt-dlp --netrc "https://pmvhaven.com/playlists/..."
 ```
 
+### Session caching
+
+After signing in with `-u`/`-p` or `--netrc`, the plugin caches your PMVHaven session cookies locally using `yt-dlp`'s cache directory (`~/.cache/yt-dlp/pmvhaven/session-<hash>.json`, permissions `0600`) so subsequent `yt-dlp` runs reuse the session instead of hitting PMVHaven's login rate limit. Passwords are never written to disk.
+
+- To disable session caching for a run: pass `--no-cache-dir`
+- To clear cached sessions: pass `--rm-cache-dir`
+
 ### Browser cookies
 
 Standard `yt-dlp` cookie flags (`--cookies` / `--cookies-from-browser`) also work. If a valid session cookie is already present, the plugin reuses it without re-submitting credentials.

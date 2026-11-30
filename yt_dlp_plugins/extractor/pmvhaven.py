@@ -1,6 +1,10 @@
+import contextlib
 import functools
+import hashlib
 import json
+import os
 import re
+import time
 
 from yt_dlp.extractor.common import InfoExtractor
 from yt_dlp.networking.exceptions import HTTPError
@@ -47,13 +51,131 @@ class _PMVHavenBaseIE(InfoExtractor):
     _ORIGIN = 'https://pmvhaven.com'
     _API_BASE = 'https://pmvhaven.com/api'
     _LOGIN_STATE_ATTR = '_pmvhaven_logged_in_user'
+    _CACHE_SECTION = 'pmvhaven'
+
+    @staticmethod
+    def _is_pmvhaven_domain(domain):
+        normalized = (domain or '').lstrip('.').lower()
+        return normalized == 'pmvhaven.com' or normalized.endswith('.pmvhaven.com')
+
+    @staticmethod
+    def _is_session_cookie_name(name):
+        lower = (name or '').lower()
+        return 'session' in lower or 'better-auth' in lower
+
+    @classmethod
+    def _session_cache_key(cls, email):
+        digest = hashlib.sha256(email.strip().lower().encode('utf-8')).hexdigest()[:16]
+        return f'session-{digest}'
 
     def _has_session_cookie(self):
         cookies = self._get_cookies(self._ORIGIN)
-        return any(
-            'session_token' in name.lower() or 'better-auth' in name.lower()
-            for name in cookies
-        )
+        return any(self._is_session_cookie_name(name) for name in cookies)
+
+    def _export_session_cookies(self):
+        if self._downloader is None or self.cookiejar is None:
+            return []
+        now = time.time()
+        exported = []
+        for cookie in self.cookiejar:
+            if not self._is_pmvhaven_domain(cookie.domain):
+                continue
+            if cookie.expires is not None and cookie.expires <= now:
+                continue
+            exported.append({
+                'domain': cookie.domain,
+                'name': cookie.name,
+                'value': cookie.value,
+                'path': cookie.path or '/',
+                'expires': cookie.expires,
+                'secure': bool(cookie.secure),
+                'discard': bool(cookie.discard),
+            })
+        return exported
+
+    def _save_cached_session(self, email):
+        if self._downloader is None or not self.cache.enabled:
+            return
+        cookies = self._export_session_cookies()
+        if not any(self._is_session_cookie_name(c['name']) for c in cookies):
+            return
+        key = self._session_cache_key(email)
+        self.cache.store(self._CACHE_SECTION, key, {
+            'cookies': cookies,
+            'saved_at': int(time.time()),
+        })
+        with contextlib.suppress(OSError):
+            cache_fn = self.cache._get_cache_fn(self._CACHE_SECTION, key, 'json')
+            os.chmod(cache_fn, 0o600)
+
+    def _clear_cached_session(self, email):
+        if self._downloader is None or not self.cache.enabled:
+            return
+        key = self._session_cache_key(email)
+        with contextlib.suppress(OSError):
+            cache_fn = self.cache._get_cache_fn(self._CACHE_SECTION, key, 'json')
+            if os.path.exists(cache_fn):
+                os.remove(cache_fn)
+
+    def _restore_cached_session(self, email):
+        if self._downloader is None or not self.cache.enabled:
+            return False
+        key = self._session_cache_key(email)
+        cached = self.cache.load(self._CACHE_SECTION, key, default=None)
+        raw_cookies = traverse_obj(cached, ('cookies', lambda _, v: isinstance(v, dict)))
+        if not raw_cookies:
+            return False
+
+        now = time.time()
+        valid_cookies = []
+        for c in raw_cookies:
+            domain = str_or_none(c.get('domain'))
+            name = str_or_none(c.get('name'))
+            value = c.get('value')
+            expires = int_or_none(c.get('expires'))
+            if not domain or not name or not isinstance(value, str):
+                continue
+            if not self._is_pmvhaven_domain(domain):
+                continue
+            if expires is not None and expires <= now:
+                continue
+            valid_cookies.append({
+                'domain': domain,
+                'name': name,
+                'value': value,
+                'path': str_or_none(c.get('path')) or '/',
+                'expires': expires,
+                'secure': bool(c.get('secure', True)),
+                'discard': bool(c.get('discard', False)),
+            })
+
+        if not any(self._is_session_cookie_name(c['name']) for c in valid_cookies):
+            self._clear_cached_session(email)
+            return False
+
+        for c in valid_cookies:
+            self._set_cookie(
+                c['domain'],
+                c['name'],
+                c['value'],
+                expire_time=c['expires'],
+                path=c['path'],
+                secure=c['secure'],
+                discard=c['discard'],
+            )
+
+        session_data = self._fetch_session(fatal=False)
+        if traverse_obj(session_data, ('user', {dict})) and not session_data.get('loginBanned'):
+            self.write_debug('Reusing cached PMVHaven session')
+            self._save_cached_session(email)
+            return True
+
+        # Cached session expired or was revoked; clear injected cookies and cache file
+        for c in valid_cookies:
+            with contextlib.suppress(KeyError):
+                self.cookiejar.clear(c['domain'], c['path'], c['name'])
+        self._clear_cached_session(email)
+        return False
 
     def _fetch_session(self, fatal=False):
         return self._download_json(
@@ -72,23 +194,30 @@ class _PMVHavenBaseIE(InfoExtractor):
         if not username:
             return
 
-        if getattr(self._downloader, self._LOGIN_STATE_ATTR, None) == username:
+        email = username.strip()
+        email_key = email.lower()
+
+        if getattr(self._downloader, self._LOGIN_STATE_ATTR, None) == email_key:
             return
 
         if self._has_session_cookie():
             existing_session = self._fetch_session(fatal=False)
             if traverse_obj(existing_session, ('user', {dict})):
                 if self._downloader is not None:
-                    setattr(self._downloader, self._LOGIN_STATE_ATTR, username)
+                    setattr(self._downloader, self._LOGIN_STATE_ATTR, email_key)
                 return
 
-        email = username.strip()
         if '@' not in email or not re.match(r'^[^\s@]+@[^\s@]+\.[^\s@]+$', email):
             raise ExtractorError(
                 'PMVHaven login requires your account email address as --username '
                 '(e.g. --username user@example.com)',
                 expected=True,
             )
+
+        if self._restore_cached_session(email_key):
+            if self._downloader is not None:
+                setattr(self._downloader, self._LOGIN_STATE_ATTR, email_key)
+            return
 
         if not password:
             raise ExtractorError(
@@ -190,8 +319,9 @@ class _PMVHavenBaseIE(InfoExtractor):
                 expected=True,
             )
 
+        self._save_cached_session(email_key)
         if self._downloader is not None:
-            setattr(self._downloader, self._LOGIN_STATE_ATTR, username)
+            setattr(self._downloader, self._LOGIN_STATE_ATTR, email_key)
 
     def _call_api(self, path, item_id, note='Downloading API JSON', query=None, fatal=True):
         url = f'{self._API_BASE}/{path.lstrip("/")}'
